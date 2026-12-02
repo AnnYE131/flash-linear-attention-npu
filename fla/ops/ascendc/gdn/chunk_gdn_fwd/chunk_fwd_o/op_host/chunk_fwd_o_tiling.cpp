@@ -14,11 +14,14 @@
 
 #include "chunk_fwd_o_tiling.h"
 #include "chunk_fwd_o_tiling_processor.h"
+#include "../op_kernel/chunk_fwd_o_tiling_key.h"
 #include <register/op_impl_registry.h>
 #include "tiling_base/data_copy_transpose_tiling.h"
 #include "tiling_base/tiling_templates_registry.h"
 
 namespace optiling {
+
+static constexpr const char *OP_NAME = "ChunkFwdO";
 
 static void ChunkFwdOTilingDataPrint(gert::TilingContext *context, const ChunkFwdOTilingData &tiling)
 {
@@ -35,6 +38,11 @@ static void ChunkFwdOTilingDataPrint(gert::TilingContext *context, const ChunkFw
     OP_LOGD(nodeName, "=== gDataType: %ld", tiling.gDataType);
     OP_LOGD(nodeName, "=== isVariedLen: %ld", tiling.isVariedLen);
     OP_LOGD(nodeName, "=== tokenBatch: %ld", tiling.tokenBatch);
+    OP_LOGD(nodeName, "=== outputLayout: %ld", tiling.outputLayout);
+    OP_LOGD(nodeName, "=== chunkNum: %ld", tiling.chunkNum);
+    OP_LOGD(nodeName, "=== hvPerHk: %ld", tiling.hvPerHk);
+    OP_LOGD(nodeName, "=== taskGroupSize: %ld", tiling.taskGroupSize);
+    OP_LOGD(nodeName, "=== numChunksPerBatch: %ld", tiling.numChunksPerBatch);
     OP_LOGD(nodeName, "=== scale: %f", tiling.scale);
     OP_LOGD(nodeName, ">>>>>>>>>>>>>>> Print ChunkFwdO tiling data end <<<<<<<<<<<<<<<<");
 }
@@ -50,8 +58,14 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
 
     auto qInputDesc = context->GetInputDesc(CHUNK_FWD_O_INPUT_Q_IDX);
     auto gInputDesc = context->GetInputDesc(CHUNK_FWD_O_INPUT_G_IDX);
-    OP_CHECK_NULL_WITH_CONTEXT(context, qInputDesc);
-    OP_CHECK_NULL_WITH_CONTEXT(context, gInputDesc);
+    if (qInputDesc == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "q");
+        return ge::GRAPH_FAILED;
+    }
+    if (gInputDesc == nullptr) {
+        OP_LOGE_WITH_INVALID_INPUT(context->GetNodeName(), "g");
+        return ge::GRAPH_FAILED;
+    }
 
     ge::DataType qDtype = qInputDesc->GetDataType();
     ge::DataType gDtype = gInputDesc->GetDataType();
@@ -66,6 +80,19 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t aicCoreNum = ascendcPlatform.GetCoreNumAic();
     size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
+    const bool *useExp2Ptr = attrPtr->GetAttrPointer<bool>(CHUNK_FWD_O_ATTR_USE_EXP2_IDX);
+    const bool useExp2 = useExp2Ptr != nullptr ? *useExp2Ptr : false;
+    const bool *stateVFirstPtr = attrPtr->GetAttrPointer<bool>(CHUNK_FWD_O_ATTR_STATE_V_FIRST_IDX);
+    const bool stateVFirst = stateVFirstPtr != nullptr ? *stateVFirstPtr : false;
+    const char *outputLayout = attrPtr->GetStr(CHUNK_FWD_O_ATTR_OUTPUT_LAYOUT_IDX);
+    const auto npuArch = ascendcPlatform.GetCurNpuArch();
+    const bool isA5 = npuArch == NpuArch::DAV_3510;
+    const bool isA6 = npuArch == NpuArch::DAV_9201;
+    if (useExp2 && !isA5 && !isA6) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                    OP_NAME, "use_exp2", "true", "use_exp2=true is supported only on A5/A6");
+        return ge::GRAPH_FAILED;
+    }
 
     ChunkFwdOTilingContext ctx{
         context->GetNodeName(),
@@ -80,16 +107,29 @@ ge::graphStatus Tiling4ChunkFwdO(gert::TilingContext *context)
         *(attrPtr->GetAttrPointer<int64_t>(CHUNK_FWD_O_ATTR_CHUNK_SIZE_IDX)),
         dataType,
         gDataType,
+        useExp2,
+        stateVFirst,
+        outputLayout,
+        isA5,
         aicCoreNum,
         sysWorkspaceSize,
+        isA6,
+        npuArch == NpuArch::DAV_2201,
     };
 
     ChunkFwdOTilingProcessor processor(ctx, *tiling);
-    OP_CHECK_IF(processor.Process() != ge::GRAPH_SUCCESS, , return ge::GRAPH_FAILED);
+    if (processor.Process() != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+    using namespace GDN;
+    const uint64_t tilingKey = GET_TPL_TILING_KEY(static_cast<uint64_t>(useExp2 ? 1 : 0),
+                                                  processor.GetOutputTokenFirst());
+    context->SetTilingKey(tilingKey);
 
     context->SetBlockDim(aicCoreNum);
     size_t *currentWorkspace = context->GetWorkspaceSizes(1);
     currentWorkspace[0] = processor.GetWorkspaceSize();
+    OP_LOGD(context->GetNodeName(),"workspace = [%zu]", currentWorkspace[0]);
 
     ChunkFwdOTilingDataPrint(context, *tiling);
     OP_LOGD(context->GetNodeName(), "Tiling4ChunkFwdO end.");

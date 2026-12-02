@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # coding: utf-8
+# Copyright (c) 2025 Huawei Technologies Co., Ltd.
 # -----------------------------------------------------------------------------------------------------------
-# Copyright (c) 2025 Tianjin University, Ltd.
+# Adapted for flash-linear-attention-npu by Tianjin University.
 # This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
@@ -43,6 +45,10 @@ class GetSocModules(Module):
                 ascend950_exclued_folders = ["arch20", "arch31", "arch32",
                     "ascend910b", "ascend910_93", "ascend310p"]
                 return any(folder in path_obj.parts for folder in ascend950_exclued_folders)
+            if option[0].lower() == "ascend960dt":
+                ascend960dt_excluded_folders = ["arch20", "arch22", "arch31", "arch32",
+                    "arch35", "arch38", "ascend910b", "ascend910_93", "ascend950", "ascend310p"]
+                return any(folder in path_obj.parts for folder in ascend960dt_excluded_folders)
             return False
 
         def is_excluded(e_f: Path, option: str):

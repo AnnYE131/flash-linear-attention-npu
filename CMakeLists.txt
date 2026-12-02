@@ -1,6 +1,8 @@
+# Copyright (c) 2025 Huawei Technologies Co., Ltd.
 # -----------------------------------------------------------------------------------------------------------
-# Copyright (c) 2025 Tianjin University, Ltd.
+# Adapted for flash-linear-attention-npu by Tianjin University.
 # This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
@@ -37,13 +39,16 @@ option(ENABLE_OOM                 "Enable kernel oom"               OFF)
 option(UT_INFERSHAPE_FLAG         "Enable infershape ut"            OFF)
 
 set(ASCEND_COMPUTE_UNIT           "ascend910b"           CACHE   STRING   "soc that need to be compiled")
+# Direct CMake callers must be normalized before the first chip lookup too.
+list(TRANSFORM ASCEND_COMPUTE_UNIT TOLOWER)
 set(ASCEND_OP_NAME                "ALL"                           CACHE   STRING   "operators that need to be compiled")
 set(ARCH_DIRECTORY                ""                           CACHE   STRING   "arch directory that need to be compiled")
 set(VENDOR_NAME                   "custom"                     CACHE   STRING   "vendor name")
-set(ASCEND_ALL_COMPUTE_UNIT       "ascend910b;ascend910_93;ascend950;mc62cm12a;kirinx90;kirin9030" CACHE STRING "all soc list")
+set(ASCEND_ALL_COMPUTE_UNIT       "ascend910b;ascend910_93;ascend950;ascend960dt;mc62cm12a;kirinx90;kirin9030" CACHE STRING "all soc list")
 
-set(SOC_VERSION_LIST ascend310p ascend910b ascend910_93 ascend950 mc62cm12a kirinx90 kirin9030)
-set(ARCH_DIRECTORY_LIST arch20 arch32 arch32 arch35 arch38 arch32 arch32)
+set(SOC_VERSION_LIST ascend310p ascend910b ascend910_93 ascend950 ascend960dt mc62cm12a kirinx90 kirin9030)
+# A6 / Ascend960DT uses the dedicated arch92 kernel implementation.
+set(ARCH_DIRECTORY_LIST arch20 arch32 arch32 arch35 arch92 arch38 arch32 arch32)
 set(BISHENG_FLAGS "" CACHE STRING "bisheng compiler flags")
 
 # 获取基础 CANN 路径
@@ -575,6 +580,11 @@ if (BUILD_OPS_RTY_KERNEL)
         )
 
         install(DIRECTORY ${op_dir}/arch35
+                DESTINATION ${IMPL_INSTALL_DIR}/ascendc/${_op_name}
+                OPTIONAL
+        )
+
+        install(DIRECTORY ${op_dir}/arch92
                 DESTINATION ${IMPL_INSTALL_DIR}/ascendc/${_op_name}
                 OPTIONAL
         )

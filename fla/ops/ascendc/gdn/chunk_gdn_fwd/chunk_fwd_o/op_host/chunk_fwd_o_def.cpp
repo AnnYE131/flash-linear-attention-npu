@@ -81,6 +81,9 @@ public:
 
         this->Attr("scale").AttrType(REQUIRED).Float(1.0);
         this->Attr("chunk_size").AttrType(REQUIRED).Int(64);
+        this->Attr("use_exp2").AttrType(OPTIONAL).Bool(false);
+        this->Attr("state_v_first").AttrType(OPTIONAL).Bool(false);
+        this->Attr("output_layout").AttrType(OPTIONAL).String("BNSD");
 
         OpAICoreConfig aicore_config;
         aicore_config.DynamicCompileStaticFlag(true)
@@ -96,6 +99,7 @@ public:
         this->AICore().AddConfig("ascend910b", aicore_config);
         this->AICore().AddConfig("ascend910_93", aicore_config);
         this->AICore().AddConfig("ascend950", aicore_config);
+        this->AICore().AddConfig("ascend960dt", aicore_config);
     }
 };
 

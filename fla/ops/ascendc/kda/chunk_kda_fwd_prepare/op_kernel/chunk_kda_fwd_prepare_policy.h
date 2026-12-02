@@ -1,0 +1,327 @@
+/**
+ * Copyright (c) 2026 Tianjin University, Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * the BSD 3-Clause License (the "License").
+ */
+
+#ifndef CHUNK_KDA_FWD_PREPARE_POLICY_H
+#define CHUNK_KDA_FWD_PREPARE_POLICY_H
+
+#include <cstdint>
+
+#define CHUNK_KDA_FWD_PREPARE_TPL_BF16 10
+#define CHUNK_KDA_FWD_PREPARE_TPL_FP32 30
+
+#define CHUNK_KDA_FWD_PREPARE_NORM_IDENTITY 0
+#define CHUNK_KDA_FWD_PREPARE_NORM_L2 1
+
+#define CHUNK_KDA_FWD_PREPARE_BETA_RAW 0
+#define CHUNK_KDA_FWD_PREPARE_BETA_SIGMOID 1
+#define CHUNK_KDA_FWD_PREPARE_BETA_TWO_SIGMOID 2
+
+#define CHUNK_KDA_FWD_PREPARE_GATE_PRECOMPUTED_STEP 0
+#define CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS 1
+#define CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID 2
+
+// 13 个输出形参始终保留；该模式只在编译期裁剪公开 GM 搬出，
+// 不改变 Prepare 内部为后续 Stage 生成 workspace/L1 数据的计算。
+#define CHUNK_KDA_FWD_PREPARE_OUTPUT_NONE 0
+#define CHUNK_KDA_FWD_PREPARE_OUTPUT_RECOMPUTE 1
+#define CHUNK_KDA_FWD_PREPARE_OUTPUT_SAVE 2
+// 只额外搬出 Akk：Aqk/Akk 是公开必选输出，而 qHat/kHat/qRstd/kRstd/betaEff
+// 只有反向重计算路径才需要。
+#define CHUNK_KDA_FWD_PREPARE_OUTPUT_FORWARD 3
+
+namespace KdaPrepare {
+
+enum class QkNormMode : uint8_t {
+    Identity = CHUNK_KDA_FWD_PREPARE_NORM_IDENTITY,
+    L2 = CHUNK_KDA_FWD_PREPARE_NORM_L2,
+};
+
+enum class BetaMode : uint8_t {
+    Raw = CHUNK_KDA_FWD_PREPARE_BETA_RAW,
+    Sigmoid = CHUNK_KDA_FWD_PREPARE_BETA_SIGMOID,
+    TwoSigmoid = CHUNK_KDA_FWD_PREPARE_BETA_TWO_SIGMOID,
+};
+
+enum class GateMode : uint8_t {
+    PrecomputedStep = CHUNK_KDA_FWD_PREPARE_GATE_PRECOMPUTED_STEP,
+    Softplus = CHUNK_KDA_FWD_PREPARE_GATE_SOFTPLUS,
+    SafeSigmoid = CHUNK_KDA_FWD_PREPARE_GATE_SAFE_SIGMOID,
+};
+
+enum class OutputMode : uint8_t {
+    // 只搬出 fwd_h/finalize 必需输出。
+    None = CHUNK_KDA_FWD_PREPARE_OUTPUT_NONE,
+    // 额外搬出 Akk（公开必选），但不搬出反向重计算中间量。
+    Forward = CHUNK_KDA_FWD_PREPARE_OUTPUT_FORWARD,
+    // 额外搬出反向重计算需要的 Akk、归一化结果和 beta_eff。
+    Recompute = CHUNK_KDA_FWD_PREPARE_OUTPUT_RECOMPUTE,
+    // 再额外搬出 qg，保留全部反向中间量。
+    Save = CHUNK_KDA_FWD_PREPARE_OUTPUT_SAVE,
+};
+
+namespace ExpDomain {
+constexpr float kLn2 = 0.69314718055994530942F;
+constexpr float kRcpLn2 = 1.44269504088896340736F;
+constexpr float kV1Bf16LowerBase2 = -126.0F;
+constexpr float kV1Bf16UpperBase2 = 120.0F;
+constexpr float kV6LowerBase2 = -80.0F;
+constexpr float kV6UpperBase2 = 80.0F;
+} // namespace ExpDomain
+
+// 两套架构共同消费这一份域合同，host 测试只验证这里的纯数值选择。
+template <bool USE_EXP2>
+struct ExpDomainTraits {
+    static constexpr bool useExp2 = USE_EXP2;
+    static constexpr float stepScale = USE_EXP2 ? ExpDomain::kRcpLn2 : 1.0F;
+    static constexpr float expInputScale = USE_EXP2 ? ExpDomain::kLn2 : 1.0F;
+
+    static constexpr float StoredBound(float base2Bound)
+    {
+        return USE_EXP2 ? base2Bound : base2Bound * ExpDomain::kLn2;
+    }
+
+    static constexpr float ClampStored(float value, float base2Lower,
+                                       float base2Upper)
+    {
+        const float lower = StoredBound(base2Lower);
+        const float upper = StoredBound(base2Upper);
+        return value < lower ? lower : (value > upper ? upper : value);
+    }
+
+    static constexpr float ToExpInput(float storedExponent)
+    {
+        return storedExponent * expInputScale;
+    }
+};
+
+template <QkNormMode NORM_MODE, BetaMode BETA_MODE, GateMode GATE_MODE,
+          bool USE_EXP2, bool SAFE_GATE, OutputMode OUTPUT_MODE>
+struct PrepareCompilePolicy {
+    static constexpr QkNormMode normMode = NORM_MODE;
+    static constexpr BetaMode betaMode = BETA_MODE;
+    static constexpr GateMode gateMode = GATE_MODE;
+    static constexpr bool useExp2 = USE_EXP2;
+    static constexpr bool safeGate = SAFE_GATE;
+    static constexpr OutputMode outputMode = OUTPUT_MODE;
+    // None/Forward/Recompute/Save 四档的搬出集合：
+    //   outputAkk          : Akk（None 之外都写）
+    //   outputRecomputeAux : qHat/kHat/qRstd/kRstd/betaEff
+    //   outputQg           : qg
+    static constexpr bool outputAkk = OUTPUT_MODE != OutputMode::None;
+    static constexpr bool outputRecomputeAux =
+        OUTPUT_MODE == OutputMode::Recompute || OUTPUT_MODE == OutputMode::Save;
+    static constexpr bool outputQg = OUTPUT_MODE == OutputMode::Save;
+};
+
+// 三段门控的唯一判定点：全工程统一用 __NPU_ARCH__ 门控（9201/3510/2201），
+// 收敛到这一个编译期结构体。Shape/Workspace/L1/Arch35Ub 一律从这里取值，不再各自 #if。
+struct PreparePlatform {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+    // A6（Ascend960DT）：AIC:AIV = 1:1，单 AIV 搬满组内 3 个 head。
+    static constexpr uint32_t headsPerGroup = 3;
+    static constexpr uint32_t aivPerAic = 1;
+    static constexpr uint32_t headsPerAiv = 3;
+    static constexpr uint32_t computeSlotCount = 3;
+    static constexpr uint32_t slotWavesPerGroup = 1;
+    static constexpr uint32_t ubCapacity = 0x5E000;        // 376 KiB
+    static constexpr uint32_t computeSlotBytes = 0x1C000;
+    static constexpr uint32_t stateBytes = 0x03000;
+#elif defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    // A5（Ascend950）：AIC:AIV = 1:2，双 AIV 各搬 2 个 head。
+    static constexpr uint32_t headsPerGroup = 4;
+    static constexpr uint32_t aivPerAic = 2;
+    static constexpr uint32_t headsPerAiv = 2;
+    static constexpr uint32_t computeSlotCount = 2;
+    static constexpr uint32_t slotWavesPerGroup = 1;
+    static constexpr uint32_t ubCapacity = 0x3E000;        // 248 KiB
+    static constexpr uint32_t computeSlotBytes = 0x1C000;
+    static constexpr uint32_t stateBytes = 0x03000;
+#else
+    // A2/A3（DAV_2201）：使用独立的 Arch22Ub（192 KiB 硬件容量），不消费
+    // UbLayout；Arch35Ub 的槽表按本 trait 展开，但 arch22 代码不读取。
+    static constexpr uint32_t headsPerGroup = 4;
+    static constexpr uint32_t aivPerAic = 2;
+    static constexpr uint32_t headsPerAiv = 2;
+    static constexpr uint32_t computeSlotCount = 2;
+    static constexpr uint32_t slotWavesPerGroup = 1;
+    static constexpr uint32_t ubCapacity = 0x30000;        // 192 KiB，与 Arch22Ub 一致
+    static constexpr uint32_t computeSlotBytes = 0x1C000;
+    static constexpr uint32_t stateBytes = 0x03000;
+#endif
+};
+
+// UB 布局模板：把「容量、计算槽/状态槽数量与起始地址」作为编译期常量集中表达，
+// 供 arch35/arch92 共用（arch22 使用独立的 Arch22Ub，只实例化不消费）。
+// 各 Stage 内偏移是三维架构共享的常数（见 Arch35Ub），只有槽数/槽基地址随平台变化。
+//
+// 槽基地址用 constexpr 函数派生而非 static 数组成员：后者在 C++14 下被 odr 使用
+// 时需要额外给出类外定义，模板类里写起来繁琐；共享消费方 Arch35Ub 用命名空间级
+// constexpr 变量接住这些值（const 内置数组天然内部链接，每个 TU 都有副本）。
+template <typename Platform>
+struct UbLayout {
+    static constexpr uint32_t kCapacity = Platform::ubCapacity;
+    static constexpr uint32_t kComputeSlotCount = Platform::computeSlotCount;
+    static constexpr uint32_t kComputeSlotBytes = Platform::computeSlotBytes;
+    static constexpr uint32_t kStateBytes = Platform::stateBytes;
+
+    // 计算槽从 0 依次排开，每槽 kComputeSlotBytes；state 槽紧跟其后，按 slot 等距。
+    static constexpr uint32_t ComputeSlotBase(uint32_t slot)
+    {
+        return slot * kComputeSlotBytes;
+    }
+
+    static constexpr uint32_t StateBase(uint32_t slot)
+    {
+        return kComputeSlotCount * kComputeSlotBytes + slot * kStateBytes;
+    }
+};
+
+// arch35/arch92 实际使用的 UB 布局实例。
+using PrepareUbLayout = UbLayout<PreparePlatform>;
+
+namespace Shape {
+constexpr uint32_t kChunkRows = 64;
+constexpr uint32_t kHeadDim = 128;
+constexpr uint32_t kValueDim = 128;
+constexpr uint32_t kSubChunkRows = 16;
+constexpr uint32_t kSubChunkCount = 4;
+// head 并行铺排与计算槽数收敛到 PreparePlatform 单一判定点。A6(1:1) head=3/槽=3、
+// 每 AIV 3 个 head 一一对应 3 个计算槽，从源头消除 4 head > 3 槽的 slot-flag 环
+// 等待；arch35/arch22 为 head=4/槽=2、每 AIC 两个 AIV 各 2 head。共享消费方不再
+// 各自 #if，只从这里取值。
+constexpr uint32_t kHeadsPerGroup = PreparePlatform::headsPerGroup;
+constexpr uint32_t kAivPerAic = PreparePlatform::aivPerAic;
+constexpr uint32_t kHeadsPerAiv = PreparePlatform::headsPerAiv;
+constexpr uint32_t kComputeSlotCount = PreparePlatform::computeSlotCount;
+constexpr uint32_t kSlotWavesPerGroup = PreparePlatform::slotWavesPerGroup;
+constexpr uint32_t kBf16MatrixBytes = 0x4000;    // [64,128] * BF16
+constexpr uint32_t kGateMatrixBytes = 0x8000;    // [64,128] * FP32
+constexpr uint32_t kScoreMatrixBytes = 0x4000;   // [64,64] * FP32
+constexpr uint32_t kQuadrantFp32Bytes = 0x1000;  // [32,32] * FP32
+constexpr uint32_t kQuadrantBf16Bytes = 0x0800;  // [32,32] * BF16
+constexpr uint32_t kRstdBytes = 0x0100;          // [64] * FP32
+constexpr uint32_t kPrefixRows[kSubChunkCount] = {16, 32, 48, 64};
+constexpr uint32_t kKMinusBytes[kSubChunkCount] = {
+    0x1000, 0x2000, 0x3000, 0x4000};
+constexpr uint32_t kScorePayloadBytes = 0x12000; // 16K Q+ + 16K K+ + 40K K-
+} // namespace Shape
+
+namespace Workspace {
+// 两套架构共用前 105 KiB：33 KiB context + 72 KiB stage payload。
+constexpr uint32_t kQHat = 0x00000;
+constexpr uint32_t kKHat = 0x04000;
+constexpr uint32_t kBetaEff = 0x08000;
+constexpr uint32_t kPayload = 0x08400;
+constexpr uint32_t kSlotStride = 0x1A400;
+constexpr uint32_t kArch35SlotStride = kSlotStride;
+
+// payload 在不同 Stage 原址换义，不在 UB/L1 内搬位。
+constexpr uint32_t kX0 = 0x0000;
+constexpr uint32_t kNegX1 = 0x2000;
+constexpr uint32_t kB = 0x3000;
+constexpr uint32_t kAkk = 0x5800;
+constexpr uint32_t kKBetaG = 0x7800;
+constexpr uint32_t kVBeta = 0xB800;
+
+constexpr uint32_t kArch35SlotCount = 4;
+constexpr uint32_t kArch35WorkgroupStride =
+    kArch35SlotCount * kSlotStride;
+// A6(1:1) 每 workgroup 只同时在途 3 个 head，slot 数从 4 收敛到 3，
+// 省掉第 4 个空闲 slot 的 GM relay。该 3 槽是 A6 的固定契约，仅 arch92 代码消费，
+// host 侧需同步使用 3（见 tiling.cpp 按 NpuArch 的显式平台分支）。不再散点 #if 门控。
+constexpr uint32_t kArch92SlotCount = 3;
+constexpr uint32_t kArch92WorkgroupStride =
+    kArch92SlotCount * kSlotStride;
+} // namespace Workspace
+
+namespace ScorePayload {
+constexpr uint32_t kQPlus = 0x0000;
+constexpr uint32_t kKPlus = 0x4000;
+constexpr uint32_t kKMinus[Shape::kSubChunkCount] = {
+    0x8000, 0x9000, 0xB000, 0xE000};
+} // namespace ScorePayload
+
+namespace L1 {
+constexpr uint32_t kCapacity = 0x80000;
+constexpr uint32_t kHeadLaneBytes = 0x12000;
+// lane = head * 0x12000，固定保留 4 项覆盖 arch35/arch22 的 4 head；
+// A6 只有 3 个 local head，仅访问前 3 项，无需单独 #if 缩短数组。
+constexpr uint32_t kHeadLane[4] = {
+    0x00000, 0x12000, 0x24000, 0x36000};
+constexpr uint32_t kX0 = 0x48000;
+constexpr uint32_t kNegX1 = 0x4C000;
+constexpr uint32_t kT = 0x50000;
+constexpr uint32_t kAkk = 0x54000;
+constexpr uint32_t kQuadrantStride = 0x1000;
+constexpr uint32_t kAkkStride = 0x2000;
+// BF16 NZ 为 [N1,M1,M0,N0]；q10=(row 32,col 0) 的元素偏移。
+constexpr uint32_t kAkkQ10Elements = 32 * 16;
+
+constexpr uint32_t kPeak = 0x7C000;
+} // namespace L1
+
+namespace Arch35Ub {
+// 容量与槽尺寸收敛到 PrepareUbLayout（UbLayout<PreparePlatform>），散点 #if 已移除；
+// arch92/arch35 共用同一套 Stage 内偏移，仅容量/槽数随平台 trait 变化。
+constexpr uint32_t kCapacity = PrepareUbLayout::kCapacity;
+constexpr uint32_t kComputeSlotBytes = PrepareUbLayout::kComputeSlotBytes;
+constexpr uint32_t kStateBytes = PrepareUbLayout::kStateBytes;
+// 槽基地址固定 4 项（上限 4 槽），按调用方的 localSlot 索引；A6 的 3 槽只用前 3 项。
+constexpr uint32_t kComputeSlotBase[4] = {
+    PrepareUbLayout::ComputeSlotBase(0), PrepareUbLayout::ComputeSlotBase(1),
+    PrepareUbLayout::ComputeSlotBase(2), PrepareUbLayout::ComputeSlotBase(3)};
+constexpr uint32_t kStateBase[4] = {
+    PrepareUbLayout::StateBase(0), PrepareUbLayout::StateBase(1),
+    PrepareUbLayout::StateBase(2), PrepareUbLayout::StateBase(3)};
+
+// V0/V1 的主计算区。
+constexpr uint32_t kQ = 0x0000;
+constexpr uint32_t kK = 0x4000;
+constexpr uint32_t kG = 0x8000;
+constexpr uint32_t kGateInput = 0x10000;
+constexpr uint32_t kV0Work = 0x18000;
+// V1 先生成四段 Kminus，再原位把 Q/K 改写为 Qplus/Kplus。
+// 最终布局为 Qplus 16 KiB + Kplus 16 KiB + G 32 KiB + Kminus 40 KiB。
+constexpr uint32_t kKMinus = 0x10000;
+
+// V3 主计算区。
+constexpr uint32_t kRawScore = 0x0000;
+constexpr uint32_t kAqk = 0x5000;
+constexpr uint32_t kLkk = 0x9000;
+constexpr uint32_t kB = 0xD000;
+constexpr uint32_t kX0 = 0xE000;
+constexpr uint32_t kX1 = 0xF000;
+constexpr uint32_t kNegX1 = 0x10000;
+constexpr uint32_t kAkkPack = 0x11000;
+
+// V6 主计算区。
+constexpr uint32_t kQg = 0x0000;
+constexpr uint32_t kKg = 0x4000;
+constexpr uint32_t kVBeta = 0x8000;
+constexpr uint32_t kGForPost = 0xC000;
+constexpr uint32_t kKBetaG = 0x14000;
+constexpr uint32_t kQgScaled = 0x18000;
+
+// 每个 local head 的向量状态与临时区。
+// sequence-major beta 按每行一个 32 Byte data block 搬入；head-major
+// beta 仍从同一起点连续存放。后续状态避开完整的 2 KiB 暂存区。
+constexpr uint32_t kBetaRaw = 0x0000;
+constexpr uint32_t kBetaEff = 0x0800;
+constexpr uint32_t kGRef[4] = {0x0A00, 0x0C00, 0x0E00, 0x1000};
+constexpr uint32_t kQRstd = 0x1200;
+constexpr uint32_t kKRstd = 0x1300;
+constexpr uint32_t kGLast = 0x1400;
+constexpr uint32_t kVfScratch = 0x1600;
+
+// Stage 偏移不越界：计算槽内最深的 Stage（V6 的 qgScaled）连同其 BF16 [64,128]
+// 负载仍落在单槽内（0x18000 + 0x4000 = 0x1C000 = kComputeSlotBytes）。
+} // namespace Arch35Ub
+
+
+
+} // namespace KdaPrepare
+
+#endif // CHUNK_KDA_FWD_PREPARE_POLICY_H
